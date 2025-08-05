@@ -4,6 +4,7 @@ import { BedrockEmbeddings } from '@langchain/aws';
 import { NodeHttpHandler } from '@smithy/node-http-handler';
 import { getNodeProxyAgent, logWrapper } from '@n8n/ai-utilities';
 import { getConnectionHintNoticeField } from '@utils/sharedFields';
+import { getAwsCredentials, getAwsCredentialProvider } from 'n8n-nodes-base/dist/nodes/Aws/GenericFunctions';
 import {
 	NodeConnectionTypes,
 	type INodeType,
@@ -106,21 +107,13 @@ export class EmbeddingsAwsBedrock implements INodeType {
 	};
 
 	async supplyData(this: ISupplyDataFunctions, itemIndex: number): Promise<SupplyData> {
-		const credentials = await this.getCredentials<{
-			region: string;
-			secretAccessKey: string;
-			accessKeyId: string;
-			sessionToken: string;
-		}>('aws');
+		const { credentials, credentialsType } = await getAwsCredentials(this);
+
 		const modelName = this.getNodeParameter('model', itemIndex) as string;
 
 		const clientConfig: BedrockRuntimeClientConfig = {
 			region: credentials.region,
-			credentials: {
-				secretAccessKey: credentials.secretAccessKey,
-				accessKeyId: credentials.accessKeyId,
-				sessionToken: credentials.sessionToken,
-			},
+			credentials: getAwsCredentialProvider(credentials, credentialsType),
 		};
 
 		const proxyAgent = getNodeProxyAgent();
