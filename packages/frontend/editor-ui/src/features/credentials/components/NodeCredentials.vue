@@ -16,9 +16,17 @@ import { useToast } from '@/app/composables/useToast';
 import TitledList from '@/app/components/TitledList.vue';
 import { useI18n } from '@n8n/i18n';
 import { useTelemetry } from '@/app/composables/useTelemetry';
-import { CREDENTIAL_ONLY_NODE_PREFIX, WORKFLOW_SETTINGS_MODAL_KEY } from '@/app/constants';
+import {
+	CREDENTIAL_ONLY_NODE_PREFIX,
+	QUICK_CONNECT_EXPERIMENT,
+	WORKFLOW_SETTINGS_MODAL_KEY,
+} from '@/app/constants';
 import { ndvEventBus } from '@/features/ndv/shared/ndv.eventBus';
 import { useCredentialsStore } from '../credentials.store';
+import { useQuickConnect } from '../composables/useQuickConnect';
+import { useCredentialOAuth } from '../composables/useCredentialOAuth';
+import { usePostHog } from '@/app/stores/posthog.store';
+import QuickConnectButton from './QuickConnectButton.vue';
 import { useNDVStore } from '@/features/ndv/shared/ndv.store';
 import { useNodeTypesStore } from '@/app/stores/nodeTypes.store';
 import { useUIStore } from '@/app/stores/ui.store';
@@ -37,6 +45,7 @@ import { useEnvFeatureFlag } from '@/features/shared/envFeatureFlag/useEnvFeatur
 
 import {
 	N8nBadge,
+	N8nButton,
 	N8nIcon,
 	N8nInput,
 	N8nInputLabel,
@@ -79,8 +88,17 @@ const ndvStore = useNDVStore();
 const uiStore = useUIStore();
 const workflowsStore = useWorkflowsStore();
 const projectsStore = useProjectsStore();
+const posthogStore = usePostHog();
 const workflowState = injectWorkflowState();
 const { check: checkEnvFeatureFlag } = useEnvFeatureFlag();
+
+// Quick connect feature flag and composable
+const isQuickConnectEnabled = computed(() =>
+	posthogStore.isVariantEnabled(QUICK_CONNECT_EXPERIMENT.name, 'variant'),
+);
+const { hasQuickConnect } = useQuickConnect();
+const { isOAuthCredentialType, isGoogleOAuthType, hasManagedOAuthCredentials, authorize } =
+	useCredentialOAuth();
 
 const canCreateCredentials = computed(
 	() =>
@@ -95,6 +113,8 @@ const toast = useToast();
 const subscribedToCredentialType = ref('');
 const filter = ref('');
 const listeningForAuthChange = ref(false);
+const oauthAbortController = ref<AbortController | null>(null);
+const pendingCredentialId = ref<string | null>(null);
 const selectRefs = ref<Array<InstanceType<typeof N8nSelect>>>([]);
 
 const node = computed(() => props.node);
@@ -215,6 +235,17 @@ onMounted(() => {
 			if (!listeningForActions.includes(name)) {
 				return;
 			}
+
+			if (name === 'createNewCredential') {
+				// If store update is skipped, it means the credential creation is part of an OAuth flow
+				// the store will be updated on OAuth success, so we can ignore this action here
+				const options = args[3];
+
+				if (options?.skipStoreUpdate) {
+					return;
+				}
+			}
+
 			const current = selected.value[credentialType];
 			let credentialsOfType: ICredentialsResponse[] = [];
 			if (props.showAll) {
@@ -264,6 +295,13 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
 	ndvEventBus.off('credential.createNew', onCreateAndAssignNewCredential);
+
+	if (oauthAbortController.value) {
+		oauthAbortController.value.abort();
+	}
+	if (pendingCredentialId.value) {
+		void credentialsStore.deleteCredential({ id: pendingCredentialId.value });
+	}
 });
 
 function getSelectedId(type: INodeCredentialDescription) {
@@ -482,7 +520,11 @@ function getCredentialsFieldLabel(credentialType: INodeCredentialDescription): s
 			interpolate: { credentialType: credentialTypeName },
 		});
 	}
-	return i18n.baseText('nodeCredentials.credentialsLabel');
+	return i18n.baseText(
+		isQuickConnectEnabled.value
+			? 'nodeCredentials.credentialsLabelShort'
+			: 'nodeCredentials.credentialsLabel',
+	);
 }
 
 function setFilter(newFilter = '') {
@@ -497,6 +539,85 @@ async function onClickCreateCredential(type: ICredentialType | INodeCredentialDe
 	selectRefs.value.forEach((select) => select.blur());
 	await nextTick();
 	createNewCredential(type.name, true, showMixedCredentials(type));
+}
+
+// Quick connect UI state helpers
+function showQuickConnectEmptyState(type: INodeCredentialDescription): boolean {
+	if (isCredentialExisting(type)) return false;
+	// Quick connect: explicit config OR managed OAuth credentials
+	return hasQuickConnect(type.name, props.node.type) || hasManagedOAuthCredentials(type.name);
+}
+
+function showStandardEmptyState(type: INodeCredentialDescription): boolean {
+	if (isCredentialExisting(type)) return false;
+	// Standard empty state when no quick connect AND not managed OAuth
+	return !hasQuickConnect(type.name, props.node.type) && !hasManagedOAuthCredentials(type.name);
+}
+
+async function onQuickConnectSignIn(credentialTypeName: string) {
+	if (hasQuickConnect(credentialTypeName, props.node.type)) {
+		// TODO: Implement quick connect flows here
+		return;
+	}
+
+	if (!isOAuthCredentialType(credentialTypeName)) {
+		return;
+	}
+
+	const credentialType = credentialsStore.getCredentialTypeByName(credentialTypeName);
+	if (!credentialType) {
+		return;
+	}
+
+	let credential: ICredentialsResponse;
+	try {
+		// Create credential on backend but don't add to store yet (wait for OAuth success)
+		credential = await credentialsStore.createNewCredential(
+			{
+				id: '',
+				name: credentialType.displayName,
+				type: credentialTypeName,
+				data: {},
+			},
+			projectsStore.currentProject?.id,
+			undefined,
+			{ skipStoreUpdate: true },
+		);
+	} catch (error) {
+		toast.showError(error, i18n.baseText('nodeCredentials.showMessage.title'));
+		return;
+	}
+
+	const controller = new AbortController();
+	oauthAbortController.value = controller;
+	pendingCredentialId.value = credential.id;
+	subscribedToCredentialType.value = credentialTypeName;
+
+	const success = await authorize(credential, controller.signal);
+
+	oauthAbortController.value = null;
+	pendingCredentialId.value = null;
+
+	// Track telemetry
+	telemetry.track('User saved credentials', {
+		credential_type: credentialTypeName,
+		workflow_id: workflowsStore.workflowId ?? null,
+		credential_id: credential.id,
+		is_complete: true,
+		is_new: true,
+		is_valid: success,
+		uses_external_secrets: false,
+		node_type: props.node.type,
+	});
+
+	if (success) {
+		// Only add credential to store after OAuth succeeds
+		credentialsStore.upsertCredential(credential);
+		onCredentialSelected(credentialTypeName, credential.id);
+	} else {
+		// Clean up the orphaned credential created before OAuth
+		void credentialsStore.deleteCredential({ id: credential.id });
+	}
 }
 </script>
 
@@ -520,6 +641,56 @@ async function onClickCreateCredential(type: ICredentialType | INodeCredentialDe
 						size="small"
 						data-test-id="node-credentials-select"
 					/>
+				</div>
+				<div
+					v-else-if="isQuickConnectEnabled && showQuickConnectEmptyState(type)"
+					:class="[
+						$style.quickConnectContainer,
+						{ [$style.noMarginTop]: isGoogleOAuthType(type.name) },
+					]"
+					data-test-id="quick-connect-empty-state"
+				>
+					<QuickConnectButton
+						:credential-type-name="type.name"
+						@click="onQuickConnectSignIn(type.name)"
+					/>
+					<span :class="$style.setupManuallyContainer">
+						<N8nText size="small" :class="$style.setupManuallyOr">
+							{{ i18n.baseText('nodeCredentials.quickConnect.or') }}
+						</N8nText>
+						<N8nLink
+							:class="$style.setupManuallyLink"
+							theme="secondary"
+							underline
+							size="small"
+							data-test-id="setup-manually-link"
+							@click="createNewCredential(type.name, true, showMixedCredentials(type))"
+						>
+							{{ i18n.baseText('nodeCredentials.quickConnect.setupManually') }}
+						</N8nLink>
+					</span>
+				</div>
+
+				<div
+					v-else-if="isQuickConnectEnabled && showStandardEmptyState(type)"
+					:class="$style.standardEmptyContainer"
+					data-test-id="standard-empty-state"
+				>
+					<N8nSelect
+						:class="$style.emptySelect"
+						size="small"
+						disabled
+						:placeholder="i18n.baseText('nodeCredentials.emptyState.noCredentials')"
+					/>
+					<N8nButton
+						v-if="canCreateCredentials"
+						type="highlightFill"
+						size="medium"
+						data-test-id="setup-credential-button"
+						@click="createNewCredential(type.name, true, showMixedCredentials(type))"
+					>
+						{{ i18n.baseText('nodeCredentials.emptyState.setupCredential') }}
+					</N8nButton>
 				</div>
 				<div
 					v-else
@@ -688,6 +859,11 @@ async function onClickCreateCredential(type: ICredentialType | INodeCredentialDe
 	color: var(--color--text);
 	margin-left: var(--spacing--3xs);
 	font-size: var(--font-size--sm);
+
+	&:hover,
+	&:focus {
+		color: var(--color--primary);
+	}
 }
 
 .input {
@@ -772,5 +948,50 @@ async function onClickCreateCredential(type: ICredentialType | INodeCredentialDe
 		opacity: 0.5;
 		cursor: not-allowed;
 	}
+}
+
+.quickConnectContainer {
+	display: flex;
+	flex-direction: row;
+	align-items: center;
+	gap: var(--spacing--2xs);
+	margin-top: var(--spacing--4xs);
+
+	&.noMarginTop {
+		margin-top: 0;
+	}
+}
+
+.setupManuallyContainer {
+	display: inline-flex;
+	align-items: baseline;
+	gap: var(--spacing--4xs);
+}
+
+.setupManuallyOr {
+	color: var(--color--text);
+}
+
+.setupManuallyLink {
+	--link--color--secondary: var(--color--text);
+
+	&:hover,
+	&:focus,
+	&:active {
+		:global(span) {
+			color: var(--color--text--shade-1);
+		}
+	}
+}
+
+.standardEmptyContainer {
+	display: flex;
+	align-items: center;
+	gap: var(--spacing--xs);
+	margin-top: var(--spacing--4xs);
+}
+
+.emptySelect {
+	flex: 1;
 }
 </style>
