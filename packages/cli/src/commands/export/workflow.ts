@@ -1,4 +1,5 @@
-import { WorkflowRepository } from '@n8n/db';
+import type { WorkflowEntity } from '@n8n/db';
+import { WorkflowRepository, WorkflowHistoryRepository } from '@n8n/db';
 import { Command } from '@n8n/decorators';
 import { Container } from '@n8n/di';
 import fs from 'fs';
@@ -7,6 +8,14 @@ import path from 'path';
 import { z } from 'zod';
 
 import { BaseCommand } from '../base-command';
+import '../../zod-alias-support';
+
+type WorkflowWithHistory = WorkflowEntity & {
+	workflowHistory?: {
+		name: string | null;
+		description: string | null;
+	};
+};
 
 const flagsSchema = z.object({
 	all: z.boolean().describe('Export all workflows').optional(),
@@ -29,6 +38,8 @@ const flagsSchema = z.object({
 			'Exports one file per workflow (useful for versioning). Must inform a directory via --output.',
 		)
 		.optional(),
+	version: z.string().describe('The version ID to export').optional(),
+	published: z.boolean().describe('Export the published/active version').optional(),
 });
 
 @Command({
@@ -37,6 +48,8 @@ const flagsSchema = z.object({
 	examples: [
 		'--all',
 		'--id=5 --output=file.json',
+		'--id=5 --version=abc-123-def',
+		'--id=5 --published',
 		'--all --output=backups/latest/',
 		'--backup --output=backups/latest/',
 	],
@@ -51,6 +64,16 @@ export class ExportWorkflowsCommand extends BaseCommand<z.infer<typeof flagsSche
 			flags.all = true;
 			flags.pretty = true;
 			flags.separate = true;
+		}
+
+		if (flags.version && flags.published) {
+			this.logger.info('Cannot use both --version and --published flags. Please specify one.');
+			return;
+		}
+
+		if (flags.version && flags.all) {
+			this.logger.info('--version flag cannot be used with --all flag.');
+			return;
 		}
 
 		if (!flags.all && !flags.id) {
@@ -101,13 +124,100 @@ export class ExportWorkflowsCommand extends BaseCommand<z.infer<typeof flagsSche
 			}
 		}
 
-		const workflows = await Container.get(WorkflowRepository).find({
+		const workflows = (await Container.get(WorkflowRepository).find({
 			where: flags.id ? { id: flags.id } : {},
 			relations: ['tags', 'shared', 'shared.project'],
-		});
+		})) as WorkflowWithHistory[];
 
 		if (workflows.length === 0) {
 			throw new UserError('No workflows found with specified filters');
+		}
+
+		if (flags.id && (flags.version || flags.published)) {
+			const workflow = workflows[0];
+			let targetVersionId: string;
+
+			if (flags.published) {
+				if (!workflow.activeVersionId) {
+					throw new UserError(
+						`Workflow "${workflow.name}" (${workflow.id}) has no published version`,
+					);
+				}
+				targetVersionId = workflow.activeVersionId;
+			} else {
+				targetVersionId = flags.version!;
+			}
+
+			if (targetVersionId !== workflow.versionId) {
+				const workflowHistory = await Container.get(WorkflowHistoryRepository).findOne({
+					where: {
+						workflowId: workflow.id,
+						versionId: targetVersionId,
+					},
+				});
+
+				if (!workflowHistory) {
+					throw new UserError(
+						`Version "${targetVersionId}" not found for workflow "${workflow.name}" (${workflow.id})`,
+					);
+				}
+
+				workflow.nodes = workflowHistory.nodes;
+				workflow.connections = workflowHistory.connections;
+				workflow.versionId = workflowHistory.versionId;
+
+				// Add workflowHistory metadata for version name and description
+				workflow.workflowHistory = {
+					name: workflowHistory.name,
+					description: workflowHistory.description,
+				};
+			}
+		}
+
+		// Handle --all --published: export all workflows in their published versions
+		if (flags.all && flags.published) {
+			const workflowsToExport = [];
+			for (const workflow of workflows) {
+				if (!workflow.activeVersionId) {
+					this.logger.warn(
+						`Skipping workflow "${workflow.name}" (${workflow.id}) - no published version`,
+					);
+					continue;
+				}
+
+				// If published version is not the current draft, fetch it from history
+				if (workflow.activeVersionId !== workflow.versionId) {
+					const workflowHistory = await Container.get(WorkflowHistoryRepository).findOne({
+						where: {
+							workflowId: workflow.id,
+							versionId: workflow.activeVersionId,
+						},
+					});
+
+					if (workflowHistory) {
+						workflow.nodes = workflowHistory.nodes;
+						workflow.connections = workflowHistory.connections;
+						workflow.versionId = workflowHistory.versionId;
+
+						// Add workflowHistory metadata for version name and description
+						workflow.workflowHistory = {
+							name: workflowHistory.name,
+							description: workflowHistory.description,
+						};
+					}
+				}
+
+				workflowsToExport.push(workflow);
+			}
+
+			// Replace workflows array with only the published ones
+			workflows.length = 0;
+			workflows.push(...workflowsToExport);
+
+			if (workflows.length === 0) {
+				this.logger.info('No workflows with published versions found.');
+				return;
+			}
 		}
 
 		if (flags.separate) {
@@ -137,8 +247,7 @@ export class ExportWorkflowsCommand extends BaseCommand<z.infer<typeof flagsSche
 		}
 	}
 
-	async catch(error: Error) {
+	async catch(_error: Error) {
 		this.logger.error('Error exporting workflows. See log messages for details.');
-		this.logger.error(error.message);
 	}
 }
