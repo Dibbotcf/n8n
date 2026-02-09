@@ -59,10 +59,13 @@ export class AiBuilderChatRequestDto extends Z.class({
 					return val;
 				})
 				.optional(),
+			valuesExcluded: z.boolean().optional(),
+			pinnedNodes: z.array(z.string()).optional(),
 		}),
 		featureFlags: z
 			.object({
 				templateExamples: z.boolean().optional(),
+				codeBuilder: z.boolean().optional(),
 				planMode: z.boolean().optional(),
 			})
 			.optional(),
