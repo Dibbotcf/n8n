@@ -17,10 +17,6 @@ const onCredentialSelected = (
 const onCredentialDeselected = (nodeName: string, credentialType: string) => {
 	unsetCredential(nodeName, credentialType);
 };
-
-const onTestNode = (_nodeName: string) => {
-	// TODO: Implement node execution
-};
 </script>
 
 <template>
@@ -47,12 +43,12 @@ const onTestNode = (_nodeName: string) => {
 		</div>
 		<div v-else :class="$style['card-list']" data-test-id="setup-cards-list">
 			<NodeSetupCard
-				v-for="state in nodeSetupStates"
+				v-for="(state, index) in nodeSetupStates"
 				:key="state.node.id"
 				:state="state"
+				:expanded="index === 0"
 				@credential-selected="onCredentialSelected(state.node.name, $event)"
 				@credential-deselected="onCredentialDeselected(state.node.name, $event)"
-				@test-node="onTestNode(state.node.name)"
 			/>
 			<div
 				v-if="isAllComplete"
